@@ -295,7 +295,7 @@ class ConfigActivity : AppCompatActivity() {
             text = "Forzar Sincronización de Cola"
             setOnClickListener {
                 activityScope.launch {
-                    val res = DepositSyncManager.syncPendingQueue(applicationContext)
+                    val res = DepositSyncManager.retryRejectedAndSync(applicationContext)
                     if (res !is SyncQueueResult.AllSynced) {
                         SyncDepositsWorker.enqueue(applicationContext)
                     }
@@ -654,11 +654,18 @@ class ConfigActivity : AppCompatActivity() {
 
     private fun refreshPendingCount() {
         activityScope.launch {
-            val count = AppDatabase.getInstance(applicationContext).pendingDepositDao().countPending()
+            val dao = AppDatabase.getInstance(applicationContext).pendingDepositDao()
+            val count = dao.countPending()
+            val rejected = dao.countRejected()
+            val rejectedInfo = if (rejected > 0) {
+                "\n$rejected rechazadas por el servidor: revísalas y pulsa Forzar Sincronización"
+            } else {
+                ""
+            }
             val syncInfo = store.getLastSyncStatus()
             val events = store.getDiagnosticEvents()
             withContext(Dispatchers.Main) {
-                queueStatusText.text = "Cola offline pendiente: $count transacciones\nÚltima sincronización: $syncInfo"
+                queueStatusText.text = "Cola offline pendiente: $count transacciones$rejectedInfo\nÚltima sincronización: $syncInfo"
                 eventsLogText.text = events
             }
         }

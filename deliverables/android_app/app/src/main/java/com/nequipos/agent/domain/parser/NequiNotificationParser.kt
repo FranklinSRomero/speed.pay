@@ -7,16 +7,9 @@ object NequiNotificationParser {
 
     const val NEQUI_PACKAGE_NAME = "com.nequi.MobileApp"
 
-    private val KNOWN_NEQUI_SMS_SENDERS = setOf(
-        "85594",
-        "890888",
-        "8595",
-        "87700",
-        "85432",
-        "898999",
-        "85784",
-        "87400"
-    )
+    // Único número desde el que Nequi envía SMS. El texto del mensaje no prueba nada:
+    // cualquiera puede escribir "Nequi: recibiste..." desde su propio celular.
+    private const val OFFICIAL_NEQUI_SMS_SENDER = "85954"
 
     fun isNequiPackage(packageName: String?): Boolean {
         val pkg = packageName?.trim()?.lowercase() ?: return false
@@ -26,17 +19,8 @@ object NequiNotificationParser {
             pkg.startsWith("co.com.nequi")
     }
 
-    fun isLikelyNequiSms(senderAddress: String?, body: String): Boolean {
-        val cleanSender = senderAddress?.trim().orEmpty()
-        val digitsSender = cleanSender.filter { it.isDigit() }
-        val lowerSender = cleanSender.lowercase()
-        val lowerBody = body.lowercase()
-        if (lowerBody.isBlank()) return false
-        if (lowerSender.contains("nequi")) return true
-        if (KNOWN_NEQUI_SMS_SENDERS.any { digitsSender == it || digitsSender.endsWith(it) }) {
-            return true
-        }
-        return lowerBody.contains("nequi")
+    fun isOfficialNequiSms(senderAddress: String?, body: String): Boolean {
+        return body.isNotBlank() && senderAddress?.trim() == OFFICIAL_NEQUI_SMS_SENDER
     }
 
     private val DECORATIVE_TITLE_PREFIX = Regex(
@@ -164,7 +148,7 @@ object NequiNotificationParser {
     fun parseSms(senderAddress: String?, body: String, capturedAtEpochMs: Long): ParsedNequiDeposit? {
         val cleanBody = body.replace(Regex("\\s+"), " ").trim()
         if (cleanBody.isEmpty()) return null
-        if (!isLikelyNequiSms(senderAddress, cleanBody)) return null
+        if (!isOfficialNequiSms(senderAddress, cleanBody)) return null
 
         val lower = cleanBody.lowercase()
         if (NEGATIVE_KEYWORDS.any { lower.contains(it) }) {
@@ -217,6 +201,7 @@ object NequiNotificationParser {
      * "45.000" -> 45000
      * "120.500,50" -> 120500.50
      * "1,250,000" -> 1250000
+     * "45,000.00" -> 45000.00 (el último separador es el decimal)
      */
     internal fun normalizeColombianAmount(raw: String): BigDecimal? {
         var cleaned = raw.trim()
@@ -225,7 +210,11 @@ object NequiNotificationParser {
         if (cleaned.isEmpty()) return null
 
         if (cleaned.contains(".") && cleaned.contains(",")) {
-            cleaned = cleaned.replace(".", "").replace(",", ".")
+            cleaned = if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+                cleaned.replace(".", "").replace(",", ".")
+            } else {
+                cleaned.replace(",", "")
+            }
         } else if (cleaned.contains(",")) {
             val parts = cleaned.split(",")
             cleaned = if (parts.last().length == 2) {

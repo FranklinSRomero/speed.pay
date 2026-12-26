@@ -12,6 +12,7 @@ import com.nequipos.agent.data.local.SecureConfigStore
 import com.nequipos.agent.data.remote.DepositSyncManager
 import com.nequipos.agent.data.remote.SyncQueueResult
 import com.nequipos.agent.domain.parser.NequiNotificationParser
+import com.nequipos.agent.domain.parser.RepostFilter
 import com.nequipos.agent.worker.SyncDepositsWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +99,8 @@ class NequiNotificationListenerService : NotificationListenerService() {
             }
             return
         }
+
+        if (repostFilter.isRepost(notifKey, parsed.rawNotification, notif.`when`, capturedMs)) return
 
         val config = store.getServerConfig()
         val isoTimestamp = DateTimeFormatter.ISO_INSTANT.format(
@@ -224,6 +227,8 @@ class NequiNotificationListenerService : NotificationListenerService() {
     companion object {
         private const val AUTO_TRIM_THRESHOLD = 15
         private const val AUTO_TRIM_KEEP_COUNT = 8
+
+        private val repostFilter = RepostFilter()
 
         private val activeInstance = AtomicReference<NequiNotificationListenerService?>(null)
 

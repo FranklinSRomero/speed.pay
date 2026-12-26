@@ -13,6 +13,18 @@ sealed class SendResult {
     data object Success : SendResult()
     data object DuplicateIgnored : SendResult()
     data class TransientFailure(val code: Int, val message: String) : SendResult()
+
+    /** El servidor nunca aceptará este aviso tal como está; reintentarlo no sirve. */
+    data class Rejected(val code: Int, val message: String) : SendResult()
+
+    companion object {
+        fun fromHttp(code: Int, message: String): SendResult = when (code) {
+            in 200..299 -> Success
+            409 -> DuplicateIgnored // Idempotencia del servidor: ya registrado
+            400, 413, 422 -> Rejected(code, message)
+            else -> TransientFailure(code, message)
+        }
+    }
 }
 
 data class HealthCheckResult(
@@ -36,9 +48,9 @@ class PosApiClient {
 
         val jsonBody = JSONObject().apply {
             put("account_alias", deposit.accountAlias)
-            put("sender_name", deposit.senderName)
+            put("sender_name", deposit.senderName.take(MAX_SENDER_CHARS))
             put("amount_cop", deposit.amountCop)
-            put("raw_notification", deposit.rawNotification)
+            put("raw_notification", deposit.rawNotification.take(MAX_RAW_CHARS))
             put("captured_at", deposit.capturedAtIso)
             put("source", deposit.source)
         }.toString()
@@ -52,11 +64,7 @@ class PosApiClient {
 
         return try {
             client.newCall(request).execute().use { response ->
-                when (response.code) {
-                    in 200..299 -> SendResult.Success
-                    409 -> SendResult.DuplicateIgnored // Idempotencia del servidor: ya registrado
-                    else -> SendResult.TransientFailure(response.code, response.message)
-                }
+                SendResult.fromHttp(response.code, response.message)
             }
         } catch (e: Exception) {
             SendResult.TransientFailure(-1, e.message ?: "Error de red LAN")
@@ -137,5 +145,11 @@ class PosApiClient {
         } catch (_: Exception) {
             false
         }
+    }
+
+    private companion object {
+        // Límites de DepositIngestIn en el servidor
+        const val MAX_SENDER_CHARS = 160
+        const val MAX_RAW_CHARS = 1000
     }
 }

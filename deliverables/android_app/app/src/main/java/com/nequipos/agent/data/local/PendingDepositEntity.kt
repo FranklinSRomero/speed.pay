@@ -14,5 +14,7 @@ data class PendingDepositEntity(
     val capturedAtIso: String,
     val capturedAtEpochMs: Long,
     val source: String = "ANDROID_NOTIFICATION",
-    val retryCount: Int = 0
+    val retryCount: Int = 0,
+    /** Motivo si el servidor rechazó el aviso. Se conserva para revisarlo, sin frenar la cola. */
+    val rejectedReason: String? = null
 )

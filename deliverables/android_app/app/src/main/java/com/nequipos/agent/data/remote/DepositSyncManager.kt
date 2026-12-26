@@ -2,6 +2,7 @@ package com.nequipos.agent.data.remote
 
 import android.content.Context
 import com.nequipos.agent.data.local.AppDatabase
+import com.nequipos.agent.data.local.PendingDepositEntity
 import com.nequipos.agent.data.local.SecureConfigStore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,31 +35,68 @@ object DepositSyncManager {
             return SyncQueueResult.AllSynced
         }
 
-        for (item in queue) {
-            when (val res = apiClient.sendDeposit(config, item)) {
+        return drainQueue(queue, send = { apiClient.sendDeposit(config, it) }) { item, res ->
+            when (res) {
                 is SendResult.Success -> {
                     dao.deleteById(item.id)
-                    val okMsg = "Último envío OK: $${item.amountCop} (${item.senderName})"
-                    store.setLastSyncStatus(okMsg)
+                    store.setLastSyncStatus("Último envío OK: $${item.amountCop} (${item.senderName})")
                     store.appendDiagnosticEvent("Enviado al servidor: $${item.amountCop}")
                 }
                 is SendResult.DuplicateIgnored -> {
                     dao.deleteById(item.id)
                     store.setLastSyncStatus("Duplicado omitido: $${item.amountCop}")
                 }
+                is SendResult.Rejected -> {
+                    val reason = "Rechazado por el servidor (HTTP ${res.code}): $${item.amountCop} de ${item.senderName}"
+                    dao.markRejected(item.id, reason)
+                    store.setLastSyncStatus(reason)
+                    store.appendDiagnosticEvent(reason)
+                }
                 is SendResult.TransientFailure -> {
                     dao.incrementRetry(item.id)
-                    val detail = when (res.code) {
-                        401 -> "Error HTTP 401: Token API incorrecto (escanea el QR nuevamente)"
-                        403 -> "Error HTTP 403: Cuenta '${item.accountAlias}' inactiva en servidor"
-                        else -> "Error de envío (HTTP ${res.code}): ${res.message}"
-                    }
+                    val detail = describeFailure(item, res)
                     store.setLastSyncStatus(detail)
                     store.appendDiagnosticEvent(detail)
-                    return SyncQueueResult.Failed(detail)
                 }
             }
         }
-        return SyncQueueResult.AllSynced
     }
+
+    /** Reintenta también los avisos que el servidor rechazó antes (acción manual del usuario). */
+    suspend fun retryRejectedAndSync(context: Context): SyncQueueResult {
+        AppDatabase.getInstance(context.applicationContext).pendingDepositDao().requeueRejected()
+        return syncPendingQueue(context)
+    }
+
+    /**
+     * Envía la cola en orden. Un aviso con problemas propios (rechazado, cuenta inactiva o
+     * error al procesarlo) no detiene a los siguientes; un fallo general sí, porque los
+     * demás fallarían igual.
+     */
+    internal suspend fun drainQueue(
+        queue: List<PendingDepositEntity>,
+        send: suspend (PendingDepositEntity) -> SendResult,
+        onResult: suspend (PendingDepositEntity, SendResult) -> Unit
+    ): SyncQueueResult {
+        var firstFailure: SyncQueueResult.Failed? = null
+        for (item in queue) {
+            val res = send(item)
+            onResult(item, res)
+            if (res is SendResult.TransientFailure) {
+                val failure = SyncQueueResult.Failed(describeFailure(item, res))
+                if (res.code !in ITEM_SCOPED_FAILURES) return failure
+                firstFailure = firstFailure ?: failure
+            }
+        }
+        return firstFailure ?: SyncQueueResult.AllSynced
+    }
+
+    private val ITEM_SCOPED_FAILURES = setOf(403, 500)
+
+    private fun describeFailure(item: PendingDepositEntity, res: SendResult.TransientFailure): String =
+        when (res.code) {
+            401 -> "Error HTTP 401: Token API incorrecto (escanea el QR nuevamente)"
+            403 -> "Error HTTP 403: Cuenta '${item.accountAlias}' inactiva en servidor"
+            else -> "Error de envío (HTTP ${res.code}): ${res.message}"
+        }
 }
