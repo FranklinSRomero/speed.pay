@@ -77,6 +77,9 @@ class ITransactionRepository(ABC):
     def create(self, tx: DepositTransaction) -> DepositTransaction: ...
 
     @abstractmethod
+    def set_audio_filename(self, tx_id: int, audio_filename: str) -> Optional[DepositTransaction]: ...
+
+    @abstractmethod
     def list_for_date(self, target_date: date) -> List[DepositTransaction]: ...
 
     @abstractmethod

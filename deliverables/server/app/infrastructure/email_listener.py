@@ -12,9 +12,10 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
 
+from app.domain.email_auth import is_authenticated_sender, parse_domains, resolve_authserv_id
 from app.domain.entities import ServerSettings
 from app.domain.services import parse_nequi_email
-from app.infrastructure.config import logger
+from app.infrastructure.config import logger, settings
 
 
 class _PlainTextHtmlExtractor(HTMLParser):
@@ -158,6 +159,12 @@ class EmailRuntimeTracker:
 email_runtime_tracker = EmailRuntimeTracker()
 
 
+_UNVERIFIABLE_PROVIDER = (
+    "no se puede comprobar la autenticidad de los correos de este proveedor. "
+    "Usa Gmail o define EMAIL_AUTHSERV_ID en el archivo .env."
+)
+
+
 class EmailImapService:
     """Lector IMAP TLS de respaldo para detectar correos de confirmación de Nequi."""
 
@@ -189,6 +196,8 @@ class EmailImapService:
             total = 0
             if status == "OK" and data and data[0]:
                 total = len(data[0].split())
+            if resolve_authserv_id(host, settings.EMAIL_AUTHSERV_ID) is None:
+                return False, f"La conexión funciona, pero {_UNVERIFIABLE_PROVIDER}"
             return True, f"Conexión IMAP exitosa ({folder}: {total} mensajes en bandeja)."
         except imaplib.IMAP4.error as exc:
             return False, f"Autenticación o acceso IMAP rechazado: {exc}"
@@ -212,6 +221,11 @@ class EmailImapService:
             return [], cfg.email_last_uid
         if not cfg.email_imap_host.strip() or not cfg.email_username.strip() or not cfg.email_password:
             raise ValueError("Faltan credenciales IMAP (servidor, usuario o contraseña de aplicación).")
+
+        authserv_id = resolve_authserv_id(cfg.email_imap_host, settings.EMAIL_AUTHSERV_ID)
+        if authserv_id is None:
+            raise ValueError(f"Canal correo detenido: {_UNVERIFIABLE_PROVIDER}")
+        allowed_domains = parse_domains(settings.NEQUI_EMAIL_DOMAINS)
 
         imap = None
         parsed_items: List[dict] = []
@@ -263,6 +277,13 @@ class EmailImapService:
                 body = _extract_email_body(msg)
                 received_at = _parse_email_date(msg)
                 parsed = parse_nequi_email(subject, sender, body, received_at)
+                if parsed is not None and not is_authenticated_sender(msg, allowed_domains, authserv_id):
+                    logger.warning(
+                        "Correo con aspecto de pago descartado: remitente no verificado (UID=%s, De=%s).",
+                        uid,
+                        sender[:120],
+                    )
+                    continue
                 if parsed is not None:
                     parsed["uid"] = uid
                     parsed_items.append(parsed)

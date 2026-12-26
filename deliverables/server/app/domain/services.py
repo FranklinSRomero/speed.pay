@@ -113,7 +113,7 @@ def entero_a_letras(numero: int) -> str:
         if millones == 1:
             partes.append("un millón")
         else:
-            partes.append(f"{_convertir_menor_mil(millones)} millones")
+            partes.append(f"{entero_a_letras(millones)} millones")
 
     if miles > 0:
         if miles == 1:
@@ -146,21 +146,25 @@ def monto_a_letras(monto: Decimal) -> str:
 
 def compute_idempotency_hash(
     account_id: int,
+    source: DepositSource,
     sender_name: str,
     amount_cop: Decimal,
     captured_at: datetime,
-    window_seconds: int = 120,
+    raw_notification: str,
 ) -> str:
     """
-    Genera un hash SHA-256 determinístico combinando:
-    cuenta_id + remitente normalizado + monto exacto + ventana de tiempo discreta.
-    Previene duplicados ante reintentos de red de WorkManager o notificaciones repetidas.
+    Identifica un aviso concreto, no "un pago parecido". Un reintento de red repite
+    exactamente el mismo instante de captura y el mismo texto; un segundo pago del
+    mismo cliente por el mismo monto trae otro instante y debe registrarse.
     """
-    epoch_seconds = int(captured_at.timestamp())
-    time_bucket = epoch_seconds // max(1, window_seconds)
-    normalized_sender = normalize_person_name(sender_name)
-    normalized_amount = f"{amount_cop.quantize(Decimal('0.01'))}"
-    payload = f"{account_id}|{normalized_sender}|{normalized_amount}|{time_bucket}"
+    payload = "|".join((
+        str(account_id),
+        source.value,
+        normalize_person_name(sender_name),
+        f"{amount_cop.quantize(Decimal('0.01'))}",
+        _to_utc_naive(captured_at).isoformat(timespec="microseconds"),
+        hashlib.sha256(raw_notification.encode("utf-8")).hexdigest(),
+    ))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -170,6 +174,7 @@ _GENERIC_SENDERS = frozenset({
     "cliente nequi",
     "cliente qr",
     "cliente qr sms",
+    "cliente qr email",
     "cliente sms",
     "pago qr",
     "qr negocios",
@@ -265,15 +270,21 @@ def find_cross_channel_duplicate(
     source: DepositSource,
     captured_at: datetime,
     window_seconds: int = 180,
-    same_channel_window_seconds: int = 120,
 ) -> Optional[DepositTransaction]:
     """
-    Detecta si una transacción entrante corresponde a un pago ya registrado
-    por otro canal (Push, SMS, Email) o en el borde de la ventana SHA-256.
+    Detecta si un aviso entrante corresponde a un pago ya registrado.
+
+    - Con referencia en ambos avisos, la referencia decide.
+    - Por el mismo canal solo es duplicado el mismo aviso (idéntico instante de captura):
+      dos pagos iguales seguidos son dos pagos.
+    - Por otro canal se empareja con el pago más cercano en el tiempo, prefiriendo
+      coincidencia de nombre sobre un remitente genérico.
     """
     target_amount = amount_cop.quantize(Decimal("0.01"))
     target_dt = _to_utc_naive(captured_at)
     incoming_ref = extract_reference_code(raw_notification)
+    best: Optional[DepositTransaction] = None
+    best_rank: tuple[bool, float] = (True, float("inf"))
 
     for tx in candidates:
         if tx.account_id != account_id:
@@ -298,14 +309,17 @@ def find_cross_channel_duplicate(
                 tx.sender_name,
                 allow_generic_wildcard=True,
             ):
-                return tx
-        else:
-            if delta_sec <= same_channel_window_seconds and (
-                normalize_person_name(sender_name) == normalize_person_name(tx.sender_name)
-            ):
-                return tx
+                rank = (not senders_match(sender_name, tx.sender_name), delta_sec)
+                if rank < best_rank:
+                    best, best_rank = tx, rank
+        elif (
+            source == tx.source
+            and delta_sec == 0
+            and normalize_person_name(sender_name) == normalize_person_name(tx.sender_name)
+        ):
+            return tx
 
-    return None
+    return best
 
 
 def build_tts_phrase(amount_cop: Decimal) -> str:
@@ -362,7 +376,11 @@ def normalize_colombian_amount(raw: str) -> Optional[Decimal]:
     if not cleaned:
         return None
     if "." in cleaned and "," in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
+        # El último separador es el decimal: "120.500,50" y también "45,000.00"
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
     elif "," in cleaned:
         parts = cleaned.split(",")
         cleaned = cleaned.replace(",", ".") if len(parts[-1]) == 2 else cleaned.replace(",", "")

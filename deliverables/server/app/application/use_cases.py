@@ -215,38 +215,22 @@ class DepositUseCases:
         if not account.is_active:
             raise ForbiddenError(f"La cuenta Nequi '{account.alias}' se encuentra inactiva.")
 
+        captured_utc_naive = _to_naive_utc(payload.captured_at)
         tx_hash = compute_idempotency_hash(
             account_id=account.id or 0,
+            source=payload.source,
             sender_name=payload.sender_name,
             amount_cop=payload.amount_cop,
-            captured_at=payload.captured_at,
-            window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
+            captured_at=captured_utc_naive,
+            raw_notification=payload.raw_notification,
         )
 
-        existing_exact = self._tx.get_by_hash(tx_hash)
-        if existing_exact:
-            if existing_exact.id is not None:
-                channels_now = parse_confirmed_channels(existing_exact.confirmed_channels, existing_exact.source)
-                if payload.source.value not in channels_now:
-                    self._tx.append_confirmed_channel(existing_exact.id, payload.source.value)
-                    self._audit.record(
-                        AuditLog(
-                            id=None,
-                            actor_username="MULTI_CHANNEL_DEDUP",
-                            action="DEPOSIT_CONFIRMED_SECOND_CHANNEL",
-                            details=(
-                                f"Tx={existing_exact.id} Monto={payload.amount_cop} "
-                                f"CanalExtra={payload.source.value}"
-                            ),
-                            ip_address=client_ip,
-                        )
-                    )
+        if self._tx.exists_by_hash(tx_hash):
             logger.info("Depósito duplicado bloqueado por idempotencia SHA-256: %s", tx_hash[:16])
             raise DuplicateTransactionError(tx_hash)
 
         # Capa 2: Deduplicación semántica multicanal (Push / SMS / Email) en ventana deslizante
-        captured_utc_naive = _to_naive_utc(payload.captured_at)
-        dedup_window = max(settings.IDEMPOTENCY_WINDOW_SECONDS, settings.CROSS_CHANNEL_DEDUP_WINDOW_SECONDS)
+        dedup_window = settings.CROSS_CHANNEL_DEDUP_WINDOW_SECONDS
         # Ventana amplia para permitir coincidencia por referencia o cercanía temporal
         lookup_start = captured_utc_naive - timedelta(seconds=max(dedup_window, 1800))
         lookup_end = captured_utc_naive + timedelta(seconds=max(dedup_window, 1800))
@@ -265,7 +249,6 @@ class DepositUseCases:
             source=payload.source,
             captured_at=captured_utc_naive,
             window_seconds=dedup_window,
-            same_channel_window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
         )
         if matched_tx is not None:
             if matched_tx.id is not None:
@@ -295,14 +278,8 @@ class DepositUseCases:
         tts_phrase = build_tts_phrase(payload.amount_cop)
         sys_cfg = self._config.get_settings()
 
-        audio_filename: Optional[str] = None
-        if sys_cfg.tts_enabled:
-            audio_filename = await self._tts.synthesize_deposit_phrase(
-                tts_phrase,
-                tx_hash,
-                voice=sys_cfg.tts_voice,
-            )
-
+        # Se guarda antes de generar el audio: sin ningún await entre la búsqueda de duplicados y el
+        # guardado, dos canales simultáneos no se registran dos veces, y un fallo de voz no pierde el pago.
         saved = self._tx.create(
             DepositTransaction(
                 id=None,
@@ -314,12 +291,24 @@ class DepositUseCases:
                 amount_words=amount_words,
                 raw_notification=payload.raw_notification,
                 source=payload.source,
-                audio_filename=audio_filename,
+                audio_filename=None,
                 captured_at=captured_utc_naive,
                 received_at=datetime.utcnow(),
                 confirmed_channels=payload.source.value,
             )
         )
+
+        if sys_cfg.tts_enabled:
+            try:
+                audio_filename = await self._tts.synthesize_deposit_phrase(
+                    tts_phrase,
+                    tx_hash,
+                    voice=sys_cfg.tts_voice,
+                )
+                if audio_filename and saved.id is not None:
+                    saved = self._tx.set_audio_filename(saved.id, audio_filename) or saved
+            except Exception:
+                logger.exception("Pago tx=%s guardado, pero falló la generación del audio.", saved.id)
 
         dto = _to_deposit_out(saved)
         device_registry.record_deposit_activity(

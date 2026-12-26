@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.domain.entities import (
@@ -17,6 +18,7 @@ from app.domain.entities import (
     User,
     UserRole,
 )
+from app.domain.exceptions import DuplicateTransactionError
 from app.domain.repositories import (
     IAccountRepository,
     IAuditRepository,
@@ -241,6 +243,22 @@ class SqlAlchemyTransactionRepository(ITransactionRepository):
             received_at=tx.received_at,
         )
         self._db.add(row)
+        try:
+            self._db.commit()
+        except IntegrityError as exc:
+            # Dos reintentos simultáneos del mismo aviso: el otro ya lo guardó
+            self._db.rollback()
+            if self.exists_by_hash(tx.idempotency_hash):
+                raise DuplicateTransactionError(tx.idempotency_hash) from exc
+            raise
+        self._db.refresh(row)
+        return self._to_entity(row)
+
+    def set_audio_filename(self, tx_id: int, audio_filename: str) -> Optional[DepositTransaction]:
+        row = self._db.query(DepositTransactionModel).filter(DepositTransactionModel.id == tx_id).first()
+        if not row:
+            return None
+        row.audio_filename = audio_filename
         self._db.commit()
         self._db.refresh(row)
         return self._to_entity(row)
