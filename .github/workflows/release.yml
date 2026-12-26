@@ -10,7 +10,29 @@ permissions:
   contents: write
 
 jobs:
+  release-preflight:
+    name: Validate Tag & Signing Key
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release requirements
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' }}
+        run: |
+          # "v.0.1.12" se compilaba como 1.0.0 y esas instalaciones dejaban de actualizarse
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' inválido. Usa el formato vX.Y.Z (ej. v0.1.17)."
+            exit 1
+          fi
+          # Con una firma distinta en cada versión, Android no deja actualizar la app
+          if [ "$HAS_KEYSTORE" != "true" ]; then
+            echo "::error::Faltan los secretos ANDROID_KEYSTORE_*. Ver deliverables/docs/DEPLOYMENT_GUIDE_24_7.md."
+            exit 1
+          fi
+
   build-server-win10:
+    needs: release-preflight
     name: Build Server EXE (Windows 10/11 · Python 3.11)
     runs-on: windows-latest
     steps:
@@ -88,6 +110,7 @@ jobs:
           path: deliverables/server/dist/NequiPayPOS_Server_Win10_11.exe
 
   build-client-win7:
+    needs: release-preflight
     name: Build Client EXE (Windows 7 SP1 Compatible · Python 3.8)
     runs-on: windows-latest
     steps:
@@ -115,6 +138,13 @@ jobs:
         run: |
           python -m pip install --upgrade "pip<25" "setuptools<70" wheel
           python -m pip install -r requirements_win7.txt "pyinstaller==5.13.2"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run client unit tests
+        shell: pwsh
+        working-directory: deliverables/client_win7
+        run: |
+          python -m unittest discover -s tests -t . -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package NequiPayPOS_Client_Win7.exe
@@ -146,6 +176,7 @@ jobs:
           path: deliverables/client_win7/dist/NequiPayPOS_Client_Win7.exe
 
   build-android-apk:
+    needs: release-preflight
     name: Build Android Agent APK (Kotlin · Min SDK 26)
     runs-on: ubuntu-latest
     steps:
@@ -205,7 +236,7 @@ jobs:
             printf 'ANDROID_KEY_PASSWORD=%s\n' "${KEY_PASS:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
             echo "Configured and verified repository secret keystore (alias: $KEY_ALIAS_SECRET)."
           else
-            echo "No ANDROID_KEYSTORE_* secrets found. Generating release keystore for installable APK..."
+            echo "Compilación de prueba (sin tag): firma temporal, este APK no sirve para actualizar."
             keytool -genkeypair -v \
               -keystore release.keystore \
               -storetype PKCS12 \
