@@ -5,9 +5,10 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from decimal import Decimal
+from email.utils import parseaddr
 from typing import Iterable, Optional
 
-from app.domain.entities import DepositSource, DepositTransaction
+from app.domain.entities import PROVIDER_DAVIPLATA, PROVIDER_NEQUI, DepositSource, DepositTransaction
 
 
 _UNIDADES = (
@@ -151,21 +152,25 @@ def compute_idempotency_hash(
     amount_cop: Decimal,
     captured_at: datetime,
     raw_notification: str,
+    provider: str = PROVIDER_NEQUI,
 ) -> str:
     """
     Identifica un aviso concreto, no "un pago parecido". Un reintento de red repite
     exactamente el mismo instante de captura y el mismo texto; un segundo pago del
     mismo cliente por el mismo monto trae otro instante y debe registrarse.
     """
-    payload = "|".join((
+    fields = [
         str(account_id),
         source.value,
         normalize_person_name(sender_name),
         f"{amount_cop.quantize(Decimal('0.01'))}",
         _to_utc_naive(captured_at).isoformat(timespec="microseconds"),
         hashlib.sha256(raw_notification.encode("utf-8")).hexdigest(),
-    ))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    ]
+    # Nequi conserva la huella de siempre: los avisos ya guardados se siguen reconociendo
+    if provider != PROVIDER_NEQUI:
+        fields.append(provider)
+    return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()
 
 
 _GENERIC_SENDERS = frozenset({
@@ -180,13 +185,18 @@ _GENERIC_SENDERS = frozenset({
     "qr negocios",
     "nequi negocios",
     "nequi",
+    "cliente daviplata",
+    "cliente daviplata qr sms",
+    "cliente daviplata qr email",
+    "daviplata",
+    "infodaviplata",
     "desconocido",
     "sin remitente",
     "sistema pos",
 })
 
 _REFERENCE_PATTERNS = (
-    re.compile(r"\b(?:ref(?:erencia)?|comprobante|mov(?:imiento)?|aprob(?:aci[oó]n)?|cod(?:igo)?)\s*[:.#-]?\s*([A-Z]{0,3}\d{5,16})\b", re.IGNORECASE),
+    re.compile(r"\b(?:ref(?:erencia)?|comprobante|mov(?:imiento)?|aprob(?:acion)?|cod(?:igo)?)\s*[:.#-]?\s*([A-Z]{0,3}\d{5,16})\b", re.IGNORECASE),
     re.compile(r"\b(M\d{6,14})\b"),
 )
 
@@ -210,8 +220,9 @@ def is_generic_sender(name: str) -> bool:
 def extract_reference_code(raw_text: str) -> Optional[str]:
     if not raw_text:
         return None
+    plain = _strip_accents(raw_text)
     for pattern in _REFERENCE_PATTERNS:
-        match = pattern.search(raw_text)
+        match = pattern.search(plain)
         if match:
             return match.group(1).upper()
     return None
@@ -270,16 +281,20 @@ def find_cross_channel_duplicate(
     source: DepositSource,
     captured_at: datetime,
     window_seconds: int = 180,
+    provider: str = PROVIDER_NEQUI,
 ) -> Optional[DepositTransaction]:
     """
     Detecta si un aviso entrante corresponde a un pago ya registrado.
 
+    - Una prueba nunca es un pago, y dos billeteras distintas nunca son el mismo pago.
     - Con referencia en ambos avisos, la referencia decide.
     - Por el mismo canal solo es duplicado el mismo aviso (idéntico instante de captura):
       dos pagos iguales seguidos son dos pagos.
     - Por otro canal se empareja con el pago más cercano en el tiempo, prefiriendo
       coincidencia de nombre sobre un remitente genérico.
     """
+    if source == DepositSource.MANUAL_TEST:
+        return None
     target_amount = amount_cop.quantize(Decimal("0.01"))
     target_dt = _to_utc_naive(captured_at)
     incoming_ref = extract_reference_code(raw_notification)
@@ -287,7 +302,7 @@ def find_cross_channel_duplicate(
     best_rank: tuple[bool, float] = (True, float("inf"))
 
     for tx in candidates:
-        if tx.account_id != account_id:
+        if tx.account_id != account_id or tx.provider != provider or tx.source == DepositSource.MANUAL_TEST:
             continue
         if tx.amount_cop.quantize(Decimal("0.01")) != target_amount:
             continue
@@ -322,8 +337,14 @@ def find_cross_channel_duplicate(
     return best
 
 
-def build_tts_phrase(amount_cop: Decimal) -> str:
+def build_tts_phrase(amount_cop: Decimal, provider: str = PROVIDER_NEQUI) -> str:
+    if provider == PROVIDER_DAVIPLATA:
+        return f"Aviso DaviPlata: {monto_a_letras(amount_cop)}."
     return f"Pago por el valor de {monto_a_letras(amount_cop)}"
+
+
+def build_test_phrase(amount_cop: Decimal) -> str:
+    return f"Esto es una prueba, no es un pago. {monto_a_letras(amount_cop)}"
 
 
 _EMAIL_NEGATIVE_KEYWORDS = (
@@ -371,6 +392,95 @@ _EMAIL_AMOUNT_ONLY = re.compile(
 )
 
 
+_DAVIPLATA_DOMAINS = ("daviplata.com", "davivienda.com")
+
+_DAVIPLATA_NEGATIVE_KEYWORDS = (
+    "pasaste",
+    "transferiste",
+    "realizaste",
+    "has enviado",
+    "ha enviado desde",
+    "desde tu daviplata",
+    "desde su daviplata",
+    "sacar plata",
+    "bit.ly",
+    "haz clic",
+    "ingresa aqui",
+    "retenida",
+    "retenido",
+)
+
+_LINK_HOST = re.compile(r"(?:https?://|\bwww\.)([^\s/?#\\<>\"')]*)", re.IGNORECASE)
+
+# Exige "$" o "COP": sin ello, un número de comprobante pasaría por importe
+_DAVIPLATA_INCOME = (
+    r"(?:recibiste|ha(?:s)?\s+recibido|(?:le|te)\s+(?:han\s+abonado|abonaron|pasaron|enviaron|transfirieron|pagaron|lleg[oó])"
+    r"|abono|pago\s+qr|transfiya\s+recibid[oa]|transferencia\s+recibida)"
+    r"(?:\s+(?:plata|dinero|un|una|abono|pago|env[ií]o|transferencia|transfiya|qr|con|por|de|valor|(?:en|a)\s+(?:tu|su)\s+daviplata))*"
+    r"\s*:?\s*(?:\$|COP)\s*(\d[\d.,]*)"
+)
+
+_DAVIPLATA_FROM_SENDER = re.compile(
+    _DAVIPLATA_INCOME + r"\s+(?:de|por\s+parte\s+de)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s.'-]{1,79}?)"
+    r"(?:\s+(?:en|a)\s+(?:tu|su)\s|\s+(?:por|con)\s|\s+el\s+\d|\s+ref|[.!,\n|]|$)",
+    re.IGNORECASE,
+)
+
+_DAVIPLATA_SENDER_PASSED = re.compile(
+    r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s.'-]{1,60}?)\s+(?:te|le)\s+(?:pas[oó]|envi[oó]|transfiri[oó])"
+    r"(?:\s+(?:plata|dinero|un\s+pago|por|de))*\s*(?:\$|COP)\s*(\d[\d.,]*)",
+    re.IGNORECASE,
+)
+
+_DAVIPLATA_AMOUNT = re.compile(_DAVIPLATA_INCOME, re.IGNORECASE)
+
+
+def _is_daviplata_email(sender_norm: str, text_norm: str) -> bool:
+    """Decide por la dirección del remitente; el texto solo cuenta si la dirección no es de ninguna de las dos."""
+    domain = parseaddr(sender_norm)[1].rpartition("@")[2]
+    if any(domain == d or domain.endswith("." + d) for d in _DAVIPLATA_DOMAINS):
+        return "daviplata" in sender_norm or "daviplata" in text_norm
+    if "nequi" in sender_norm:
+        return False
+    return "daviplata" in sender_norm or ("daviplata" in text_norm and "nequi" not in text_norm)
+
+
+def _has_foreign_link(text: str) -> bool:
+    """Enlace a un sitio ajeno a DaviPlata. Los del pie oficial del correo no son sospechosos."""
+    for host in _LINK_HOST.findall(text):
+        host = host.lower().rstrip(".,;:!")
+        if not any(host == d or host.endswith("." + d) for d in _DAVIPLATA_DOMAINS):
+            return True
+    return False
+
+
+def _parse_daviplata_text(subject: str, body: str) -> Optional[tuple[Decimal, str]]:
+    combined = f"{subject} | {body}"
+    combined_norm = _strip_accents(combined).lower()
+    if any(bad in combined_norm for bad in (*_EMAIL_NEGATIVE_KEYWORDS, *_DAVIPLATA_NEGATIVE_KEYWORDS)):
+        return None
+    if _has_foreign_link(combined):
+        return None
+    texts = (subject, body)
+    for text in texts:
+        match = _DAVIPLATA_FROM_SENDER.search(text)
+        amount = normalize_colombian_amount(match.group(1)) if match else None
+        if amount:
+            return amount, match.group(2).strip().rstrip(".,!;:")
+        match = _DAVIPLATA_SENDER_PASSED.search(text)
+        amount = normalize_colombian_amount(match.group(2)) if match else None
+        if amount:
+            name = re.sub(r"^(?:info\s*)?daviplata\s+", "", match.group(1).strip(), flags=re.IGNORECASE)
+            if not name.lower().startswith(("alguien", "daviplata", "infodaviplata")):
+                return amount, name
+    for text in texts:
+        match = _DAVIPLATA_AMOUNT.search(text)
+        amount = normalize_colombian_amount(match.group(1)) if match else None
+        if amount:
+            return amount, "Cliente DaviPlata QR/Email" if re.search(r"\bqr\b", combined_norm) else "Cliente DaviPlata"
+    return None
+
+
 def normalize_colombian_amount(raw: str) -> Optional[Decimal]:
     cleaned = (raw or "").strip().replace(" ", "").rstrip(".,")
     if not cleaned:
@@ -402,8 +512,9 @@ def parse_nequi_email(
     received_at: datetime,
 ) -> Optional[dict]:
     """
-    Analiza correos entrantes de notificación Nequi / Nequi Negocios.
-    Retorna dict con amount_cop, sender_name, raw_notification y captured_at, o None si no aplica.
+    Analiza correos entrantes de notificación Nequi / Nequi Negocios / DaviPlata.
+    Retorna dict con amount_cop, sender_name, raw_notification, captured_at y provider, o None si no aplica.
+    No comprueba la autenticidad del remitente: de eso se encarga is_authenticated_sender.
     """
     clean_subject = " ".join((subject or "").split()).strip()
     clean_sender = " ".join((sender or "").split()).strip()
@@ -411,6 +522,18 @@ def parse_nequi_email(
 
     sender_norm = _strip_accents(clean_sender).lower()
     combined_norm = _strip_accents(f"{clean_subject} {clean_body}").lower()
+
+    if _is_daviplata_email(sender_norm, combined_norm):
+        found = _parse_daviplata_text(clean_subject, clean_body)
+        if found is None:
+            return None
+        return {
+            "amount_cop": found[0],
+            "sender_name": found[1],
+            "raw_notification": f"{clean_subject} | {clean_body}".strip(" |")[:950],
+            "captured_at": received_at,
+            "provider": PROVIDER_DAVIPLATA,
+        }
 
     if not ("nequi" in sender_norm or "nequi" in combined_norm):
         return None
@@ -432,6 +555,7 @@ def parse_nequi_email(
                     "sender_name": name,
                     "raw_notification": snippet,
                     "captured_at": received_at,
+                    "provider": PROVIDER_NEQUI,
                 }
 
         m2 = _EMAIL_SENDER_BEFORE_SENT.search(text)
@@ -445,6 +569,7 @@ def parse_nequi_email(
                         "sender_name": raw_name.rstrip(".,!;:") or "Cliente Nequi",
                         "raw_notification": snippet,
                         "captured_at": received_at,
+                        "provider": PROVIDER_NEQUI,
                     }
 
     for text in (clean_subject, clean_body, combined):
@@ -458,6 +583,7 @@ def parse_nequi_email(
                     "sender_name": generic,
                     "raw_notification": snippet,
                     "captured_at": received_at,
+                    "provider": PROVIDER_NEQUI,
                 }
 
     return None

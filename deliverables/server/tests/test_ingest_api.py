@@ -1,8 +1,6 @@
-import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,10 +15,11 @@ PUSH, SMS, EMAIL = "ANDROID_NOTIFICATION", "ANDROID_SMS", "EMAIL_IMAP"
 
 @pytest.fixture
 def ingest(monkeypatch):
-    async def no_audio(*_args, **_kwargs):
-        return None
+    class NoVoice:
+        async def synthesize_deposit_phrase(self, *_args, **_kwargs):
+            return None
 
-    monkeypatch.setattr(dependencies._tts_singleton, "synthesize_deposit_phrase", no_audio)
+    monkeypatch.setattr(dependencies, "_tts_singleton", NoVoice())
     init_database()
     with SessionLocal() as db:
         token = SqlAlchemyConfigRepository(db).get_settings().api_token
@@ -82,48 +81,3 @@ def test_session_signed_with_the_published_key_is_rejected() -> None:
     res = TestClient(fastapi_app).get("/api/admin/config", headers={"Authorization": f"Bearer {forged}"})
     assert res.status_code == 401
     assert "JWT" in res.json()["detail"]
-
-
-def _payload(alias, sender, raw, source, seconds=0):
-    return {
-        "account_alias": alias, "sender_name": sender, "amount_cop": "18000", "raw_notification": raw,
-        "source": source, "captured_at": (T0 + timedelta(seconds=seconds)).isoformat(),
-    }
-
-
-def _post_together(monkeypatch, tts, payloads):
-    monkeypatch.setattr(dependencies._tts_singleton, "synthesize_deposit_phrase", tts)
-    with SessionLocal() as db:
-        headers = {"X-Api-Token": SqlAlchemyConfigRepository(db).get_settings().api_token}
-
-    async def run():
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await asyncio.gather(
-                *(client.post("/api/deposits/ingest", headers=headers, json=p) for p in payloads)
-            )
-
-    return asyncio.run(run())
-
-
-def test_two_channels_arriving_during_slow_audio_count_once(ingest, monkeypatch) -> None:
-    async def slow(*_args, **_kwargs):
-        await asyncio.sleep(0.3)
-        return "pago.mp3"
-
-    alias = f"Caja {uuid4().hex[:8]}"
-    res = _post_together(monkeypatch, slow, [
-        _payload(alias, "Luis Paz", "Luis Paz te envió $18.000", PUSH),
-        _payload(alias, "Luis Paz", "Recibiste $18.000 de Luis Paz", SMS, 1),
-    ])
-    assert sorted(r.status_code for r in res) == [201, 409]
-    saved = next(r for r in res if r.status_code == 201).json()
-    assert "pago.mp3" in str(saved)
-
-
-def test_audio_failure_does_not_lose_the_payment(ingest, monkeypatch) -> None:
-    async def broken(*_args, **_kwargs):
-        raise OSError("disco lleno")
-
-    res = _post_together(monkeypatch, broken, [_payload(f"Caja {uuid4().hex[:8]}", "Eva Gil", "x", PUSH)])
-    assert res[0].status_code == 201

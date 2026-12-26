@@ -56,12 +56,15 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 720
+    JWT_REMEMBER_DAYS: int = 30
     COOKIE_SECURE: bool = False
     CROSS_CHANNEL_DEDUP_WINDOW_SECONDS: int = 180
+    # Dos avisos con la misma referencia, cuenta y monto son el mismo pago dentro de este margen.
+    REFERENCE_DEDUP_WINDOW_HOURS: int = 24
     TTS_VOICE: str = "es-CO-SalomeNeural"
     TTS_TIMEOUT_SECONDS: float = 6.0
-    # Dominios desde los que Nequi puede notificar pagos (separados por coma).
-    NEQUI_EMAIL_DOMAINS: str = "nequi.com.co,nequi.com"
+    # Dominios desde los que Nequi y DaviPlata pueden notificar pagos (separados por coma).
+    NEQUI_EMAIL_DOMAINS: str = "nequi.com.co,nequi.com,davivienda.com,daviplata.com"
     # Identificador con el que tu proveedor de correo firma Authentication-Results.
     # Solo hace falta si no usas Gmail.
     EMAIL_AUTHSERV_ID: str = ""
