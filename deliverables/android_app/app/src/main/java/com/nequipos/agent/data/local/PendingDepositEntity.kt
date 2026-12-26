@@ -1,5 +1,6 @@
 package com.nequipos.agent.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -16,5 +17,7 @@ data class PendingDepositEntity(
     val source: String = "ANDROID_NOTIFICATION",
     val retryCount: Int = 0,
     /** Motivo si el servidor rechazó el aviso. Se conserva para revisarlo, sin frenar la cola. */
-    val rejectedReason: String? = null
+    val rejectedReason: String? = null,
+    @ColumnInfo(defaultValue = "'NEQUI'")
+    val provider: String = "NEQUI"
 )

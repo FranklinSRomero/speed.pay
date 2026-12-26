@@ -9,8 +9,12 @@ import kotlinx.coroutines.sync.withLock
 
 sealed class SyncQueueResult {
     data object AllSynced : SyncQueueResult()
+    /** No queda nada por reintentar, pero [rejectedCount] avisos requieren revisión manual. */
+    data class SyncedWithRejections(val syncedCount: Int, val rejectedCount: Int) : SyncQueueResult()
     data object NotConfigured : SyncQueueResult()
     data class Failed(val detail: String) : SyncQueueResult()
+
+    val needsRetry: Boolean get() = this is NotConfigured || this is Failed
 }
 
 object DepositSyncManager {
@@ -20,7 +24,7 @@ object DepositSyncManager {
     suspend fun syncPendingQueue(context: Context): SyncQueueResult = syncMutex.withLock {
         val appCtx = context.applicationContext
         val dao = AppDatabase.getInstance(appCtx).pendingDepositDao()
-        val store = SecureConfigStore(appCtx)
+        val store = SecureConfigStore.getInstance(appCtx)
         val config = store.getServerConfig()
 
         if (!config.isConfigured) {
@@ -79,16 +83,21 @@ object DepositSyncManager {
         onResult: suspend (PendingDepositEntity, SendResult) -> Unit
     ): SyncQueueResult {
         var firstFailure: SyncQueueResult.Failed? = null
+        var synced = 0
+        var rejected = 0
         for (item in queue) {
             val res = send(item)
             onResult(item, res)
+            if (res is SendResult.Success || res is SendResult.DuplicateIgnored) synced++
+            if (res is SendResult.Rejected) rejected++
             if (res is SendResult.TransientFailure) {
                 val failure = SyncQueueResult.Failed(describeFailure(item, res))
                 if (res.code !in ITEM_SCOPED_FAILURES) return failure
                 firstFailure = firstFailure ?: failure
             }
         }
-        return firstFailure ?: SyncQueueResult.AllSynced
+        return firstFailure
+            ?: if (rejected > 0) SyncQueueResult.SyncedWithRejections(synced, rejected) else SyncQueueResult.AllSynced
     }
 
     private val ITEM_SCOPED_FAILURES = setOf(403, 500)

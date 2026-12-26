@@ -19,6 +19,9 @@ interface PendingDepositDao {
     @Query("SELECT * FROM pending_deposits WHERE rejectedReason IS NULL ORDER BY capturedAtEpochMs ASC, id ASC")
     suspend fun getAllChronological(): List<PendingDepositEntity>
 
+    @Query("SELECT * FROM pending_deposits WHERE id = :id")
+    suspend fun findById(id: Long): PendingDepositEntity?
+
     @Query("DELETE FROM pending_deposits WHERE id = :id")
     suspend fun deleteById(id: Long)
 
@@ -38,7 +41,7 @@ interface PendingDepositDao {
     suspend fun requeueRejected()
 }
 
-@Database(entities = [PendingDepositEntity::class], version = 2, exportSchema = false)
+@Database(entities = [PendingDepositEntity::class], version = 3, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun pendingDepositDao(): PendingDepositDao
 
@@ -52,13 +55,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_deposits ADD COLUMN provider TEXT NOT NULL DEFAULT 'NEQUI'")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "nequipos_offline_queue.db"
-                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { INSTANCE = it }
             }
         }
     }

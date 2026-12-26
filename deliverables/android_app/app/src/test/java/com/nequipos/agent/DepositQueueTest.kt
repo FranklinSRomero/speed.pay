@@ -6,6 +6,7 @@ import com.nequipos.agent.data.remote.SendResult
 import com.nequipos.agent.data.remote.SyncQueueResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,7 +30,8 @@ class DepositQueueTest {
     @Test
     fun `rejected deposit does not block the ones behind it`() {
         val (result, sent) = drain(422, 201, 409)
-        assertEquals(SyncQueueResult.AllSynced, result)
+        assertEquals(SyncQueueResult.SyncedWithRejections(syncedCount = 2, rejectedCount = 1), result)
+        assertFalse(result.needsRetry)
         assertEquals(listOf(1L, 2L, 3L), sent)
     }
 
